@@ -1,0 +1,17 @@
+# OS & Editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.tmp
+*.bak
+*.swp
+
+# IDE / Agent local configs
+.vs/
+.vscode/
+.idea/
+.agent/
+.agents/
+_agent/
+_agents/
+node_modules/

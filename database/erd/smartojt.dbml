@@ -1,0 +1,603 @@
+// ============================================================================
+// Project: SmartOJT - Three-Party OJT Management & IoT Attendance Platform
+// Target DBMS: MySQL 8.0 (utf8mb4_0900_ai_ci)
+// ORM Target: ASP.NET Core 10 + EF Core 10 (MySql.EntityFrameworkCore)
+// Architecture: Core 17-Table 3NF Schema (Pragmatic EF Core 10 Mapping)
+// Compatible with: https://dbdiagram.io
+// ============================================================================
+
+Project SmartOJT {
+  database_type: 'MySQL'
+  Note: '''
+    SmartOJT Core 17-Table Production Database Schema (MySQL 8.0).
+    Target Stack: ASP.NET Core 10 + EF Core 10 (MySql.EntityFrameworkCore).
+    Covers Core Modules:
+    - Core Identity & Multi-Tenant RBAC (4 tables)
+    - Module A (TP1): OJT Terms, Student Roster, Positions, Applications, Placements (5 tables)
+    - Module B (TP4 & TP5): IoT Attendance Kiosks (RFID + TOTP QR) & Offline-First Sync (2 tables)
+    - Module C (TP2): Weekly Logs, Leave/Correction Requests & Alerts (3 tables)
+    - Module D (TP3): Mentor Evaluations, Final Reports/Grades & QR Certificates (3 tables)
+  '''
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+Enum user_role {
+  ADMIN
+  OJT_COORDINATOR
+  LECTURER
+  COMPANY_REP
+  MENTOR
+  STUDENT
+}
+
+Enum term_status {
+  DRAFT
+  OPEN
+  ONGOING
+  CLOSED
+}
+
+Enum eligibility_status {
+  ELIGIBLE
+  DEFERRED
+  WITHDRAWN
+}
+
+Enum company_approval_status {
+  PENDING
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+Enum position_approval_status {
+  PENDING
+  APPROVED
+  REJECTED
+  CLOSED
+}
+
+Enum application_status {
+  APPLIED
+  ACCEPTED
+  REJECTED
+  OFFER_ACCEPTED
+  OFFER_DECLINED
+  WITHDRAWN
+}
+
+Enum placement_status {
+  ACTIVE
+  MENTOR_CONFIRMED
+  COMPLETED
+  CANCELLED
+}
+
+Enum kiosk_connection_status {
+  ONLINE
+  OFFLINE
+  MAINTENANCE
+}
+
+Enum attendance_check_type {
+  CHECK_IN
+  CHECK_OUT
+}
+
+Enum attendance_method {
+  RFID
+  QR
+  MANUAL_CORRECTION
+}
+
+Enum weekly_log_status {
+  SUBMITTED
+  APPROVED
+  REVISION_REQUESTED
+}
+
+Enum request_type {
+  LEAVE
+  ATTENDANCE_CORRECTION
+}
+
+Enum request_status {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+Enum alert_type {
+  LATE_LOG
+  ABSENCE
+  MISSING_CHECKOUT
+  KIOSK_OFFLINE
+}
+
+Enum alert_severity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+Enum alert_status {
+  OPEN
+  RESOLVED
+  DISMISSED
+}
+
+Enum evaluation_type {
+  MIDTERM
+  FINAL
+}
+
+Enum grade_pass_status {
+  PENDING
+  PASSED
+  FAILED
+}
+
+// ============================================================================
+// CORE IDENTITY & RBAC
+// ============================================================================
+
+Table user {
+  id bigint [pk, increment]
+  company_id bigint [null, note: 'Populated strictly for COMPANY_REP and MENTOR for tenant scoping']
+  email varchar(255) [not null, unique]
+  password_hash varchar(255) [not null]
+  full_name varchar(150) [not null]
+  phone varchar(20) [null]
+  role user_role [not null]
+  is_active boolean [not null, default: true, note: 'Soft deactivation; preserves historical FKs and audit trail']
+  last_login_at datetime [null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (company_id, role, is_active) [name: 'idx_user_company_role']
+    (role, is_active) [name: 'idx_user_role_active']
+  }
+}
+
+Table student_profile {
+  user_id bigint [pk, note: 'Shared 1:1 PK/FK with user.id (strict 3NF subtype)']
+  student_code varchar(30) [not null, unique, note: 'University student ID (MSSV) imported from Excel']
+  major varchar(100) [not null]
+  cohort varchar(20) [null, note: 'Academic cohort, e.g., K17']
+  rfid_uid varchar(32) [null, unique, note: 'RC522 RFID card UID for on-site kiosk check-in']
+  default_cv_url varchar(500) [null, note: 'Latest uploaded PDF CV URL']
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+}
+
+// ============================================================================
+// MODULE A: OJT TERMS, COMPANIES & RECRUITMENT (TP1)
+// ============================================================================
+
+Table ojt_term {
+  id bigint [pk, increment]
+  code varchar(30) [not null, unique, note: 'e.g., OJT-2026-SUM']
+  name varchar(150) [not null]
+  start_date date [not null]
+  end_date date [not null]
+  registration_deadline datetime [not null]
+  final_report_deadline datetime [not null]
+  max_applications int [not null, default: 3]
+  min_attendance_rate decimal(5,2) [not null, default: 80.00]
+  required_weekly_logs int [not null, default: 10]
+  late_log_grace_days int [not null, default: 2, note: 'Alert rule: days after week_end_date before raising LATE_LOG']
+  max_unexcused_absences int [not null, default: 3, note: 'Alert rule threshold for ABSENCE escalation']
+  kiosk_offline_threshold_mins int [not null, default: 5, note: 'Alert rule threshold for KIOSK_OFFLINE']
+  status term_status [not null, default: 'DRAFT']
+  created_by bigint [not null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (status, start_date) [name: 'idx_ojt_term_status_start']
+  }
+}
+
+Table term_student {
+  id bigint [pk, increment]
+  term_id bigint [not null]
+  student_id bigint [not null, note: 'References student_profile.user_id']
+  eligibility_status eligibility_status [not null, default: 'ELIGIBLE']
+  imported_by bigint [not null, note: 'Admin who imported the Excel roster']
+  imported_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  Note: 'Tracks students enrolled in each OJT term so Coordinator can track unplaced students and support OJT retakes across terms.'
+
+  indexes {
+    (term_id, student_id) [unique, name: 'uq_term_student_enrollment']
+    (term_id, eligibility_status) [name: 'idx_term_student_eligibility']
+  }
+}
+
+Table company {
+  id bigint [pk, increment]
+  tax_code varchar(30) [not null, unique]
+  name varchar(200) [not null]
+  website varchar(255) [null]
+  contact_email varchar(255) [not null]
+  contact_phone varchar(20) [not null]
+  ojt_address varchar(500) [not null, note: 'Physical on-site OJT address']
+  work_start_time time [not null, default: '08:00:00', note: 'Standard shift start time']
+  work_end_time time [not null, default: '17:30:00', note: 'Standard shift end time']
+  checkin_window_start time [not null, default: '06:30:00', note: 'Earliest allowed kiosk check-in time']
+  checkout_window_end time [not null, default: '21:00:00', note: 'Latest allowed kiosk check-out time']
+  approval_status company_approval_status [not null, default: 'PENDING']
+  reviewed_by bigint [null, note: 'OJT Coordinator who reviewed registration']
+  reviewed_at datetime [null]
+  rejection_reason varchar(500) [null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (approval_status, created_at) [name: 'idx_company_approval_status']
+  }
+}
+
+Table job_position {
+  id bigint [pk, increment]
+  term_id bigint [not null]
+  company_id bigint [not null]
+  title varchar(200) [not null]
+  description text [not null]
+  requirements text [null]
+  quota int [not null, note: 'Maximum accepted interns for this position']
+  work_location varchar(500) [not null]
+  approval_status position_approval_status [not null, default: 'PENDING']
+  reviewed_by bigint [null]
+  reviewed_at datetime [null]
+  created_by bigint [not null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  Note: 'Named job_position instead of reserved MySQL keyword POSITION.'
+
+  indexes {
+    (term_id, approval_status) [name: 'idx_job_position_term_status']
+    (company_id, term_id, approval_status) [name: 'idx_job_position_company_term']
+  }
+}
+
+Table application {
+  id bigint [pk, increment]
+  position_id bigint [not null]
+  student_id bigint [not null]
+  cv_url varchar(500) [not null, note: 'Immutable snapshot of PDF CV submitted at application time']
+  cover_note text [null]
+  status application_status [not null, default: 'APPLIED']
+  reviewed_by bigint [null, note: 'COMPANY_REP reviewer']
+  reviewed_at datetime [null]
+  applied_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (position_id, student_id) [unique, name: 'uq_application_position_student']
+    (student_id, status) [name: 'idx_application_student_status']
+    (position_id, status) [name: 'idx_application_position_status']
+  }
+}
+
+Table placement {
+  id bigint [pk, increment]
+  application_id bigint [not null, unique, note: 'Originating application with status OFFER_ACCEPTED']
+  term_id bigint [not null]
+  student_id bigint [not null]
+  company_id bigint [not null]
+  position_id bigint [not null]
+  mentor_id bigint [null, note: 'Assigned by COMPANY_REP (must belong to same company_id)']
+  lecturer_id bigint [null, note: 'Assigned by OJT_COORDINATOR']
+  start_date date [not null]
+  end_date date [not null]
+  status placement_status [not null, default: 'ACTIVE']
+  mentor_confirmed_at datetime [null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  Note: 'Uses single-column FKs for clean EF Core 10 mapping; term_id and company_id are derived from job_position at creation time to support uq_placement_term_student and O(1) tenant scoping.'
+
+  indexes {
+    (term_id, student_id) [unique, name: 'uq_placement_term_student']
+    (company_id, status) [name: 'idx_placement_company_status']
+    (company_id, mentor_id, status) [name: 'idx_placement_company_mentor']
+    (lecturer_id, term_id, status) [name: 'idx_placement_lecturer_term']
+  }
+}
+
+// ============================================================================
+// MODULE B: IOT ATTENDANCE KIOSK & VERIFICATION (TP4 & TP5)
+// ============================================================================
+
+Table kiosk {
+  id bigint [pk, increment]
+  company_id bigint [not null]
+  device_code varchar(64) [not null, unique, note: 'Unique hardware identifier used in MQTT topics']
+  name varchar(150) [not null]
+  site_location varchar(255) [null]
+  totp_secret varchar(128) [not null, note: 'Encrypted shared secret for rotating QR TOTP verification']
+  totp_step_seconds int [not null, default: 30]
+  connection_status kiosk_connection_status [not null, default: 'OFFLINE']
+  firmware_version varchar(30) [null]
+  last_heartbeat_at datetime [null]
+  is_active boolean [not null, default: true]
+  registered_by bigint [not null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (company_id, is_active) [name: 'idx_kiosk_company_active']
+    (connection_status, last_heartbeat_at) [name: 'idx_kiosk_heartbeat_monitor']
+  }
+}
+
+Table attendance_record {
+  id bigint [pk, increment]
+  placement_id bigint [not null]
+  kiosk_id bigint [null, note: 'NULL only when method = MANUAL_CORRECTION']
+  correction_request_id bigint [null, note: 'Populated when created from an approved ATTENDANCE_CORRECTION request']
+  idempotency_key varchar(100) [not null, unique, note: 'Prevents duplicate inserts during offline ESP32 retry or manual correction']
+  work_date date [not null, note: 'Local business date for fast timesheet grouping and absence checks']
+  check_type attendance_check_type [not null]
+  method attendance_method [not null]
+  recorded_at datetime [not null, note: 'Actual event timestamp from kiosk RTC DS3231 or approved correction time']
+  synced_at datetime [not null, default: `CURRENT_TIMESTAMP`, note: 'Server ingestion timestamp']
+  is_offline_sync boolean [not null, default: false]
+
+  indexes {
+    (placement_id, work_date, check_type) [name: 'idx_attendance_placement_date_type']
+    (kiosk_id, recorded_at) [name: 'idx_attendance_kiosk_recorded']
+    (correction_request_id) [name: 'idx_attendance_correction_req']
+  }
+}
+
+// ============================================================================
+// MODULE C: INTERNSHIP TRACKING, REQUESTS & ALERTS (TP2)
+// ============================================================================
+
+Table weekly_log {
+  id bigint [pk, increment]
+  placement_id bigint [not null]
+  week_number int [not null]
+  week_start_date date [not null]
+  week_end_date date [not null]
+  tasks_done text [not null]
+  working_hours decimal(5,2) [not null]
+  learning_outcomes text [not null]
+  status weekly_log_status [not null, default: 'SUBMITTED']
+  mentor_comment text [null]
+  reviewed_by bigint [null]
+  reviewed_at datetime [null]
+  submitted_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (placement_id, week_number) [unique, name: 'uq_weekly_log_placement_week']
+    (placement_id, status) [name: 'idx_weekly_log_placement_status']
+  }
+}
+
+Table attendance_request {
+  id bigint [pk, increment]
+  placement_id bigint [not null]
+  request_type request_type [not null]
+  target_date date [not null, note: 'Leave start date or missed attendance date']
+  end_date date [null, note: 'Optional end date for multi-day LEAVE; NULL or equal to target_date otherwise']
+  correction_check_type attendance_check_type [null, note: 'Required when request_type = ATTENDANCE_CORRECTION']
+  proposed_recorded_at datetime [null, note: 'Proposed check-in/out timestamp when request_type = ATTENDANCE_CORRECTION']
+  reason text [not null]
+  evidence_file_url varchar(500) [null]
+  status request_status [not null, default: 'PENDING']
+  reviewed_by bigint [null, note: 'Assigned MENTOR reviewer']
+  reviewed_at datetime [null]
+  review_comment varchar(500) [null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (placement_id, status, target_date) [name: 'idx_request_placement_status_date']
+    (placement_id, request_type, target_date) [name: 'idx_request_placement_type_date']
+  }
+}
+
+Table alert {
+  id bigint [pk, increment]
+  alert_type alert_type [not null]
+  severity alert_severity [not null, default: 'WARNING']
+  placement_id bigint [null, note: 'Set for LATE_LOG, ABSENCE, MISSING_CHECKOUT']
+  kiosk_id bigint [null, note: 'Set for KIOSK_OFFLINE']
+  dedup_key varchar(120) [not null, unique, note: 'Idempotent key preventing background job alert storms']
+  title varchar(200) [not null]
+  message varchar(500) [not null]
+  reference_date date [null]
+  status alert_status [not null, default: 'OPEN']
+  resolved_by bigint [null]
+  resolved_at datetime [null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  Note: 'Persisted operational alerts; real-time user notifications are pushed transiently via SignalR.'
+
+  indexes {
+    (placement_id, status, alert_type) [name: 'idx_alert_placement_status']
+    (kiosk_id, status) [name: 'idx_alert_kiosk_status']
+    (status, alert_type, created_at) [name: 'idx_alert_open_queue']
+  }
+}
+
+// ============================================================================
+// MODULE D: EVALUATION, GRADING, CERTIFICATES & AUDIT (TP3)
+// ============================================================================
+
+Table evaluation {
+  id bigint [pk, increment]
+  placement_id bigint [not null]
+  eval_type evaluation_type [not null]
+  mentor_id bigint [not null]
+  attitude_score decimal(5,2) [not null, note: '0.00 - 10.00 discipline & work attitude score']
+  technical_score decimal(5,2) [not null, note: '0.00 - 10.00 professional & technical skill score']
+  teamwork_score decimal(5,2) [not null, note: '0.00 - 10.00 communication & teamwork score']
+  total_score decimal(5,2) [not null, note: '0.00 - 10.00 overall evaluation score']
+  overall_comment text [not null]
+  submitted_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (placement_id, eval_type) [unique, name: 'uq_evaluation_placement_type']
+    (mentor_id, submitted_at) [name: 'idx_evaluation_mentor']
+  }
+}
+
+Table final_report {
+  id bigint [pk, increment]
+  placement_id bigint [not null, unique, note: '1:1 final OJT report & lecturer grading record per placement']
+  report_file_url varchar(500) [not null]
+  student_note text [null]
+  submitted_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  final_score decimal(4,2) [null, note: '0.00 - 10.00 final OJT grade entered by Lecturer']
+  pass_status grade_pass_status [not null, default: 'PENDING']
+  lecturer_feedback text [null]
+  graded_by bigint [null]
+  graded_at datetime [null]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (graded_by, pass_status) [name: 'idx_final_report_grader_status']
+  }
+}
+
+Table completion_certificate {
+  id bigint [pk, increment]
+  placement_id bigint [not null, unique, note: 'Issued only for PASSED placements']
+  certificate_no varchar(50) [not null, unique]
+  verify_token char(36) [not null, unique, note: 'Public UUID token embedded in QR code for Guest verification']
+  pdf_url varchar(500) [null]
+  issued_by bigint [not null]
+  issued_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  is_revoked boolean [not null, default: false]
+  revoked_reason varchar(300) [null]
+}
+
+Table audit_log {
+  id bigint [pk, increment]
+  actor_id bigint [null, note: 'NULL for automated background jobs or IoT sync rejections']
+  action varchar(100) [not null, note: 'e.g., GRADE_UPDATED, ATTENDANCE_CORRECTED, CERTIFICATE_ISSUED']
+  entity_name varchar(100) [not null]
+  entity_id varchar(64) [not null]
+  old_value json [null]
+  new_value json [null]
+  ip_address varchar(45) [null]
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  Note: 'Immutable append-only audit trail for sensitive mutations.'
+
+  indexes {
+    (entity_name, entity_id, created_at) [name: 'idx_audit_entity_history']
+    (actor_id, created_at) [name: 'idx_audit_actor_time']
+    (action, created_at) [name: 'idx_audit_action_time']
+  }
+}
+
+// ============================================================================
+// FOREIGN KEY RELATIONSHIPS
+// ============================================================================
+
+// Identity & Subtype
+Ref fk_user_company: user.company_id > company.id [delete: restrict]
+Ref fk_student_profile_user: user.id - student_profile.user_id [delete: cascade]
+
+// Module A: Terms, Companies & Recruitment
+Ref fk_ojt_term_creator: ojt_term.created_by > user.id [delete: restrict]
+Ref fk_term_student_term: term_student.term_id > ojt_term.id [delete: restrict]
+Ref fk_term_student_student: term_student.student_id > student_profile.user_id [delete: restrict]
+Ref fk_term_student_importer: term_student.imported_by > user.id [delete: restrict]
+
+Ref fk_company_reviewer: company.reviewed_by > user.id [delete: restrict]
+
+Ref fk_job_position_term: job_position.term_id > ojt_term.id [delete: restrict]
+Ref fk_job_position_company: job_position.company_id > company.id [delete: restrict]
+Ref fk_job_position_reviewer: job_position.reviewed_by > user.id [delete: restrict]
+Ref fk_job_position_creator: job_position.created_by > user.id [delete: restrict]
+
+Ref fk_application_position: application.position_id > job_position.id [delete: restrict]
+Ref fk_application_student: application.student_id > student_profile.user_id [delete: restrict]
+Ref fk_application_reviewer: application.reviewed_by > user.id [delete: restrict]
+
+Ref fk_placement_application: application.id - placement.application_id [delete: restrict]
+Ref fk_placement_term: placement.term_id > ojt_term.id [delete: restrict]
+Ref fk_placement_student: placement.student_id > student_profile.user_id [delete: restrict]
+Ref fk_placement_company: placement.company_id > company.id [delete: restrict]
+Ref fk_placement_position: placement.position_id > job_position.id [delete: restrict]
+Ref fk_placement_mentor: placement.mentor_id > user.id [delete: restrict]
+Ref fk_placement_lecturer: placement.lecturer_id > user.id [delete: restrict]
+
+// Module B: IoT Kiosk & Attendance
+Ref fk_kiosk_company: kiosk.company_id > company.id [delete: restrict]
+Ref fk_kiosk_registrar: kiosk.registered_by > user.id [delete: restrict]
+
+Ref fk_attendance_placement: attendance_record.placement_id > placement.id [delete: restrict]
+Ref fk_attendance_kiosk: attendance_record.kiosk_id > kiosk.id [delete: restrict]
+Ref fk_attendance_correction_req: attendance_record.correction_request_id > attendance_request.id [delete: restrict]
+
+// Module C: Logs, Requests & Alerts
+Ref fk_weekly_log_placement: weekly_log.placement_id > placement.id [delete: restrict]
+Ref fk_weekly_log_reviewer: weekly_log.reviewed_by > user.id [delete: restrict]
+
+Ref fk_request_placement: attendance_request.placement_id > placement.id [delete: restrict]
+Ref fk_request_reviewer: attendance_request.reviewed_by > user.id [delete: restrict]
+
+Ref fk_alert_placement: alert.placement_id > placement.id [delete: cascade]
+Ref fk_alert_kiosk: alert.kiosk_id > kiosk.id [delete: cascade]
+Ref fk_alert_resolver: alert.resolved_by > user.id [delete: set null]
+
+// Module D: Evaluations, Reports, Certificates & Audit
+Ref fk_evaluation_placement: evaluation.placement_id > placement.id [delete: restrict]
+Ref fk_evaluation_mentor: evaluation.mentor_id > user.id [delete: restrict]
+
+Ref fk_final_report_placement: placement.id - final_report.placement_id [delete: restrict]
+Ref fk_final_report_grader: final_report.graded_by > user.id [delete: restrict]
+
+Ref fk_certificate_placement: placement.id - completion_certificate.placement_id [delete: restrict]
+Ref fk_certificate_issuer: completion_certificate.issued_by > user.id [delete: restrict]
+
+Ref fk_audit_log_actor: audit_log.actor_id > user.id [delete: set null]
+
+// ============================================================================
+// TABLE GROUPS (dbdiagram.io Visual Grouping & Color Coding)
+// ============================================================================
+
+TableGroup Core_Identity [color: #3498db] {
+  company
+  user
+  student_profile
+  audit_log
+}
+
+TableGroup Recruitment_Placement [color: #2ecc71] {
+  ojt_term
+  term_student
+  job_position
+  application
+  placement
+}
+
+TableGroup IoT_Attendance [color: #e67e22] {
+  kiosk
+  attendance_record
+}
+
+TableGroup Tracking_Alerts [color: #9b59b6] {
+  weekly_log
+  attendance_request
+  alert
+}
+
+TableGroup Evaluation_Grading [color: #e74c3c] {
+  evaluation
+  final_report
+  completion_certificate
+}
